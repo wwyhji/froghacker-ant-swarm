@@ -27,6 +27,9 @@ TRAIL_TTL_MS     = 30 * 60 * 1000   # 30 min
 ALARM_TTL_MS     =  6 * 60 * 60 * 1000  # 6 hours
 RECRUIT_TTL_MS   = 24 * 60 * 60 * 1000  # 24 hours (overridden by deadline)
 TERRITORY_TTL_MS = 60 * 1000        # 60 seconds (must renew)
+CASE_TTL_MS      = 0                # 案件轨迹不过期
+OUTWARD_BONUS    = 1.0
+INWARD_BONUS     = 1.0
 
 DEFAULT_DB_PATH = ".ant_swarm/pheromone.db"
 
@@ -48,6 +51,8 @@ class Pheromone:
 
     @property
     def is_expired(self) -> bool:
+        if self.ttl_ms <= 0:
+            return False
         return time.time() > self.expires_at
 
     def parse_value(self) -> dict:
@@ -170,7 +175,7 @@ class PheromoneDB:
         TTL expiration is checked at read time — no daemon needed.
         """
         now_ms = time.time() * 1000
-        where = ["(created_at * 1000 + ttl_ms) > ?"]
+        where = ["(ttl_ms <= 0 OR (created_at * 1000 + ttl_ms) > ?)"]
         params: list = [now_ms]
 
         if ptype:
@@ -270,7 +275,7 @@ class PheromoneDB:
         now_ms = time.time() * 1000
         cur = self.conn.execute("""
             DELETE FROM pheromone
-            WHERE (created_at * 1000 + ttl_ms) <= ?
+            WHERE ttl_ms > 0 AND (created_at * 1000 + ttl_ms) <= ?
         """, (now_ms,))
         self.conn.commit()
         return cur.rowcount
@@ -285,7 +290,7 @@ class PheromoneDB:
         """Return counts by pheromone type."""
         rows = self.conn.execute("""
             SELECT type, COUNT(*) FROM pheromone
-            WHERE (created_at * 1000 + ttl_ms) > ?
+            WHERE ttl_ms <= 0 OR (created_at * 1000 + ttl_ms) > ?
             GROUP BY type
         """, (time.time() * 1000,)).fetchall()
         return {row[0]: row[1] for row in rows}
@@ -301,6 +306,16 @@ NEGATIVE_OUTCOMES = frozenset({
     "failure", "failed", "fail",
     "blocked", "error",
 })
+
+# 秦军「最启/最殿」军功: 首尾重赏, 中间常规
+FIRST_MOVER_BONUS = 2.0   # 最启(先登): 某 key 的第一条 success trail 额外加权
+CLOSURE_BONUS = 2.0       # 最殿(殿后): 某 key 闭环时的最后一条 success trail 额外加权
+
+# 幻觉对抗接线 (见 tools/antihallucination/ 七层体系)
+# 信息素层只认「可信度标注字段」, 由上层 Worker 跑 HallucinationGuard 后写入,
+# 零依赖 —— pheromone.py 不 import antihallucination(避免循环依赖/拉重依赖)。
+HALLUCINATION_RATE_KEY = "hallucination_rate"  # 0~1, 越高越幻觉 (1 - rate = trust)
+HALLUCINATION_TRUST_THRESHOLD = 0.3            # trust <= 0.3 视为幻觉 trail, 剔除
 
 
 def _trail_direction(value) -> int:
@@ -338,62 +353,230 @@ def _trail_direction(value) -> int:
     return 1
 
 
-def score_tasks(pheromones: list[Pheromone], worker_id: str, role: str = "") -> dict[str, float]:
-    """Score each task key based on pheromone concentrations.
+def _trail_trust(value) -> float:
+    """返回 trail 的可信度 0~1, 供信息素层对幻觉声称降权。
 
-    Rules (pure local decision):
-      a) Territory held by another worker → score = -1 (skip)
-      b) Each positive trail on key → +1; a dead-end trail → -1
-      c) Recruit urgency (closer to deadline = higher score); a recruit with
-         a role hint is only open to workers of that role (soft match)
-      d) Alarm on key → penalty (blocker unresolved)
+    约定字段(由上层 Worker 跑 HallucinationGuard 后写入 value):
+      - "hallucination_rate" (0~1, 越高越幻觉) → trust = 1 - rate
+      - "trust" (0~1, 越高越可信) → 直接使用
+    无标注 → 1.0(向后兼容, 不因缺标注误伤历史 trail)。
+    """
+    if not isinstance(value, dict):
+        return 1.0
+    if "trust" in value:
+        try:
+            return float(max(0.0, min(1.0, value["trust"])))
+        except (TypeError, ValueError):
+            pass
+    rate = value.get(HALLUCINATION_RATE_KEY)
+    if rate is not None:
+        try:
+            r = float(rate)
+            return max(0.0, min(1.0, 1.0 - r))
+        except (TypeError, ValueError):
+            pass
+    return 1.0
 
-    Returns {key: score}. Keys with score < 0 are unavailable.
+
+def _weighted_trail_delta(trails: list[Pheromone], key_closed: bool) -> float:
+    """对一个 key 的 trail 序列做「最启/最殿」首尾加权, 返回净贡献.
+
+    秦军军功: 先登(第一条 success)与殿后(闭环时最后一条 success)重赏,
+    中间跟随常规。死路 trail 恒 -1(负反馈不参与首尾加权)。
+
+    key_closed=True 表示该 key 已收尾(无活跃 recruit), 此时末条 success 才是殿后。
+    """
+    success = [p for p in trails if _trail_direction(p.parse_value()) > 0]
+    dead = [p for p in trails if _trail_direction(p.parse_value()) < 0]
+
+    delta = -float(len(dead))  # 死路每条 -1
+
+    if not success:
+        return delta
+
+    success.sort(key=lambda p: p.created_at)
+
+    # 幻觉 trail(不可信声称)当它不存在: 既不 +1 也不 -1 —— 幻觉不代表死路,
+    # 只是这个声称不可信, 不该指引他人。过滤后再判首尾(幻觉不占先登/殿后名额)。
+    trusted = [(p, _trail_trust(p.parse_value())) for p in success]
+    trusted = [(p, t) for p, t in trusted if t > HALLUCINATION_TRUST_THRESHOLD]
+
+    for i, (p, trust) in enumerate(trusted):
+        w = trust * 1.0
+        if len(trusted) >= 2:                       # 单兵无首尾, 需>=2条才有先登/殿后
+            if i == 0:                              # 最启(先登)
+                w += trust * FIRST_MOVER_BONUS
+            if i == len(trusted) - 1 and key_closed:  # 最殿(殿后, 需闭环)
+                w += trust * CLOSURE_BONUS
+        delta += w
+
+    return delta
+
+
+@dataclass(frozen=True)
+class MacroScope:
+    """游标给出的工作面。蚂蚁只在这片里打分。"""
+    node_id: str = ""
+    domain: str = ""
+    tags: tuple[str, ...] = ()
+    mode: str = "outward"  # outward | inward
+
+
+def load_macro_scope(path: str | None = None) -> MacroScope | None:
+    """读取游标文件。没有游标时蚂蚁不做宏观过滤。"""
+    if path is None:
+        path = str(Path.cwd() / "knowledge" / "_cursor_state.json")
+    cursor = Path(path)
+    if not cursor.is_file():
+        return None
+    try:
+        data = json.loads(cursor.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    mode = data.get("mode") or "outward"
+    if mode not in ("outward", "inward"):
+        mode = "outward"
+    tags = data.get("tags") or []
+    if not isinstance(tags, list):
+        tags = []
+    return MacroScope(
+        node_id=str(data.get("node_id") or ""),
+        domain=str(data.get("domain") or ""),
+        tags=tuple(str(tag) for tag in tags if str(tag).strip()),
+        mode=mode,
+    )
+
+
+def _scope_tokens(scope: MacroScope) -> list[str]:
+    raw = [scope.node_id, scope.domain, *scope.tags]
+    return [token.strip().lower() for token in raw if token and len(token.strip()) >= 2]
+
+
+def _key_in_scope(key: str, group: list[Pheromone], scope: MacroScope | None) -> bool:
+    if scope is None:
+        return True
+    tokens = _scope_tokens(scope)
+    if not tokens:
+        return True
+    blob = " ".join([key, *[p.value or "" for p in group]]).lower()
+    return any(token in blob for token in tokens)
+
+
+def _has_trusted_success(trails: list[Pheromone]) -> bool:
+    for pheromone in trails:
+        if _trail_direction(pheromone.parse_value()) <= 0:
+            continue
+        if _trail_trust(pheromone.parse_value()) > HALLUCINATION_TRUST_THRESHOLD:
+            return True
+    return False
+
+
+def deposit_case_trails(db: "PheromoneDB", case_id: str, workout: dict,
+                        scope: MacroScope | None = None) -> list[int]:
+    """把归档三格写成不过期的案件轨迹，挂在游标节点上。"""
+    if not workout:
+        return []
+    key = scope.node_id if scope and scope.node_id else f"case:{case_id}"
+    written: list[int] = []
+    for end in ("attack", "defense", "forensics"):
+        for record in workout.get(end) or []:
+            if not isinstance(record, dict):
+                continue
+            artifact = str(record.get("artifact") or "").strip()
+            if not artifact:
+                continue
+            written.append(db.deposit(
+                "case", key, "case",
+                {
+                    "case_id": case_id,
+                    "end": end,
+                    "kind": record.get("kind") or "",
+                    "artifact": artifact,
+                    "outcome": "success",
+                },
+                ttl_ms=CASE_TTL_MS,
+            ))
+    return written
+
+
+def score_tasks(pheromones: list[Pheromone], worker_id: str, role: str = "",
+                scope: MacroScope | None = None) -> dict[str, float]:
+    """在游标工作面内给键打分。告警和死路不进候选。
+
+    规则：
+      a) 别人占着的领地 → -1
+      b) 成功轨迹按先登/殿后加权；死路的键直接剔除
+      c) 招募紧急度只加在仍留在候选里的键上
+      d) 告警还在的键不进候选
+      e) 游标范围外的键不打分。往外走偏向还没成功轨迹的键，往里收偏向已有可信轨迹的键。
     """
     scores: dict[str, float] = {}
-    trail_scores: dict[str, int] = {}
+    trails_by_key: dict[str, list[Pheromone]] = {}
+    grouped: dict[str, list[Pheromone]] = {}
     blocked_keys: set[str] = set()
+    recruit_keys: set[str] = set()
 
     for p in pheromones:
-        key = p.key
+        grouped.setdefault(p.key, []).append(p)
 
-        if p.type == "territory":
-            if p.worker_id != worker_id:
-                scores[key] = -1.0  # Occupied by another worker
-            # Own territory = neutral
+    for key, group in grouped.items():
+        if not _key_in_scope(key, group, scope):
+            continue
+        for p in group:
+            if p.type == "territory":
+                if p.worker_id != worker_id:
+                    scores[key] = -1.0
+            elif p.type in ("trail", "case"):
+                trails_by_key.setdefault(key, []).append(p)
+            elif p.type == "alarm":
+                blocked_keys.add(key)
+            elif p.type == "recruit":
+                recruit_keys.add(key)
+                val = p.parse_value()
+                hint = val.get("role")
+                if hint and hint != role:
+                    scores[key] = -1.0
+                    continue
+                urgency = _deadline_score(val.get("deadline"), val.get("deadline_hours"))
+                scores[key] = scores.get(key, 0) + urgency
 
-        elif p.type == "trail":
-            trail_scores[key] = trail_scores.get(key, 0) + _trail_direction(p.parse_value())
+    dead_keys: set[str] = set()
+    for key, trails in trails_by_key.items():
+        if any(_trail_direction(p.parse_value()) < 0 for p in trails):
+            dead_keys.add(key)
+            continue
+        if scores.get(key, 0) < 0 or key in blocked_keys:
+            continue
+        closed = key not in recruit_keys
+        scores[key] = scores.get(key, 0) + _weighted_trail_delta(trails, closed)
 
-        elif p.type == "alarm":
-            blocked_keys.add(key)
+    for key in blocked_keys | dead_keys:
+        scores.pop(key, None)
 
-        elif p.type == "recruit":
-            val = p.parse_value()
-            # Soft role matching: a role-hinted recruit is only open to a
-            # matching-role worker; a role-less recruit is open to all.
-            hint = val.get("role")
-            if hint and hint != role:
-                scores[key] = -1.0  # wrong skill — don't help (avoid harm)
+    if scope is not None:
+        for key, trails in list(trails_by_key.items()):
+            if key not in scores and key not in blocked_keys and key not in dead_keys:
                 continue
-            urgency = _deadline_score(val.get("deadline"), val.get("deadline_hours"))
-            scores[key] = scores.get(key, 0) + urgency
-
-    # Apply trail density bonus (only to non-blocked, non-occupied keys)
-    for key, delta in trail_scores.items():
-        if scores.get(key, 0) >= 0 and key not in blocked_keys:
-            scores[key] = scores.get(key, 0) + delta
-
-    # Apply blocker penalty
-    for key in blocked_keys:
-        if scores.get(key, 0) >= 0:
-            scores[key] = max(0, scores.get(key, 0) - 5)
+            if key not in scores or scores[key] < 0:
+                continue
+            trusted = _has_trusted_success(trails)
+            if scope.mode == "inward" and trusted:
+                scores[key] += INWARD_BONUS
+            elif scope.mode == "outward" and not trusted:
+                scores[key] += OUTWARD_BONUS
+        for key, value in list(scores.items()):
+            if value < 0 or key in trails_by_key:
+                continue
+            if scope.mode == "outward":
+                scores[key] = value + OUTWARD_BONUS
 
     return scores
 
 
 def pick_best_task(pheromones: list[Pheromone], worker_id: str,
-                   role: str = "") -> Optional[str]:
+                   role: str = "", scope: MacroScope | None = None) -> Optional[str]:
     """Pick the best task key for a worker.
 
     Args:
@@ -404,7 +587,7 @@ def pick_best_task(pheromones: list[Pheromone], worker_id: str,
     Returns:
         Best task key, or None if no tasks available.
     """
-    scores = score_tasks(pheromones, worker_id, role)
+    scores = score_tasks(pheromones, worker_id, role, scope=scope)
 
     # Filter unavailable
     available = {k: v for k, v in scores.items() if v >= 0}
@@ -424,6 +607,7 @@ def _default_ttl(ptype: str) -> int:
         "alarm": ALARM_TTL_MS,
         "recruit": RECRUIT_TTL_MS,
         "territory": TERRITORY_TTL_MS,
+        "case": CASE_TTL_MS,
     }.get(ptype, TRAIL_TTL_MS)
 
 

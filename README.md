@@ -43,9 +43,12 @@
 
 ## ✨ 特性
 
-- **四种信息素** — trail（我解过）/ alarm（卡住了）/ recruit（急招人）/ territory（我正在做）
+- **四种信息素** — trail（我解过）/ alarm（卡住了）/ recruit（急招人）/ territory（我正在做）+ case（不过期的案件轨迹）
 - **CAS 原子抢占** — `BEGIN IMMEDIATE` 事务串行化，同一任务恰好一人认领
-- **信息素方向位** — `outcome ∈ {dead_end/failed/blocked}` 记 -1，避免「此路不通」被当正反馈
+- **信息素方向位** — `outcome ∈ {dead_end/failed/blocked}` 记 -1，避免「此路不通」被当正反馈；死路的键直接退出候选
+- **首尾重赏** — 同一 key 的第一条成功 trail（先登）与闭环时的最后一条（殿后）额外加权，中间跟随常规
+- **幻觉降权** — trail 可带 `hallucination_rate`/`trust` 标注，低可信轨迹被剔除、不占首尾名额（与 antihallucination 仓库对接）
+- **游标工作面** — `MacroScope` 限定蚂蚁只在游标范围内打分，往外走偏向未走过的新键、往里收偏向已有可信轨迹的键
 - **role 感知打分** — role 提示的 recruit 只对匹配 role 的 Worker 开放（避免帮倒忙）
 - **Worker P2P** — 点对点消息 / 求助广播 / 任务交接，基于同一块信息素黑板，无需独立消息中间件
 - **跨 Worker 质量验证** — 双 Worker 交叉验证（summary 一致→verified，不一致→disputed 需第三 Worker 裁定），用冗余去幻觉

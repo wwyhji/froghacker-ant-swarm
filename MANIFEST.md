@@ -7,7 +7,7 @@
 
 | 文件 | 能力 | 来源 |
 |------|------|------|
-| `ant_swarm/pheromone.py` | 信息素层（四种信息素 + CAS 抢占 + 方向位 + role 感知打分） | `tools/ccm/pheromone.py` |
+| `ant_swarm/pheromone.py` | 信息素层（四种信息素 + case 轨迹 + CAS 抢占 + 方向位 + role 感知打分 + 首尾重赏 + 幻觉降权 + MacroScope 游标工作面） | `tools/ccm/pheromone.py` |
 | `ant_swarm/protocol.py` | Worker 状态机 + 消息类型 + CCMError | `tools/ccm/protocol.py` |
 | `ant_swarm/worker_p2p.py` | Worker 直连（P2P 消息，基于信息素黑板） | `tools/ccm/worker_p2p.py` |
 | `ant_swarm/quality.py` | 跨 Worker 质量验证（交叉验证 + 冲突解决） | `tools/ccm/quality.py` |
@@ -19,7 +19,7 @@
 
 1. **去平台依赖**：`worker_p2p.py` 三处 `from tools.swallow_trap import record`（平台错误记录模块）→ 标准库 `logging`。
 2. **绝对导入 → 相对导入**：`from tools.ccm.pheromone` → `from .pheromone`；`from tools.ccm.protocol` → `from .protocol`。
-3. **默认路径**：`.froghacker/pheromone.db` → `.ant_swarm/pheromone.db`（`DEFAULT_DB_PATH` 与 docstring 示例）。
+3. **默认路径**：`.froghacker/pheromone.db` → `.ant_swarm/pheromone.db`（`DEFAULT_DB_PATH` 与 docstring 示例）；`load_macro_scope` 默认游标路径改为 `<cwd>/knowledge/_cursor_state.json`（去 `tools.core.utils.repo_root`）。
 4. **测试导入**：`from tools.ccm.pheromone` → `from ant_swarm.pheromone`。
 
 ## 三、未开源（本仓库不含）

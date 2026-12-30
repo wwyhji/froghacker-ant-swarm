@@ -265,11 +265,11 @@ class TestPheromoneStress(unittest.TestCase):
         trails = db.scan(ptype="trail", key=key)
         self.assertEqual(len(trails), 3)
 
-        # Scoring should reflect density
+        # Scoring should reflect density (首尾加权: 先登+3 中间+1 末条未闭环+1 = 5)
         active = db.scan()
         scores = score_tasks(active, "w_new")
-        self.assertAlmostEqual(scores[key], 3.0, delta=0.1,
-                               msg="Trail density score should be 3")
+        self.assertAlmostEqual(scores[key], 5.0, delta=0.1,
+                               msg="Trail density score should be 5 (first-mover bonus)")
 
         db.close()
 
@@ -331,27 +331,19 @@ class TestPheromoneStress(unittest.TestCase):
         # Worker 2 hits a blocker on task:B
         db.deposit("alarm", "task:B", "w2", {"reason": "missing tool"})
 
-        # Worker 3 scans — A has trail+recruit (best), C has only recruit,
-        # B has recruit+alarm (penalized). Order: A > C > B
+        # Worker 3 scans — A has trail+recruit, C has only recruit,
+        # B has an alarm and is not a candidate.
         active = db.scan()
         best = pick_best_task(active, "w3")
         self.assertEqual(best, "task:A",
-                         f"Should pick task:A (recruit+trail > recruit only > recruit+alarm), got {best}")
+                         f"Should pick task:A (recruit+trail > recruit only), got {best}")
 
-        # Task scores should make sense
         scores = score_tasks(active, "w3")
-        # task:A: recruit ~9.6 + trail(+1) ≈ 10.6  (best)
-        # task:C: recruit ~9.6 + no trail ≈ 9.6     (middle)
-        # task:B: recruit ~9.6 + alarm(-5) ≈ 4.6    (worst)
         self.assertGreater(scores["task:A"], scores["task:C"],
                            "Task with trail+recruit should outrank recruit-only")
-        self.assertGreater(scores["task:C"], scores["task:B"],
-                           "Clean recruit should outrank alarmed recruit")
-        # All non-blocked tasks should have positive scores
+        self.assertNotIn("task:B", scores)
         self.assertGreater(scores["task:A"], 0)
         self.assertGreater(scores["task:C"], 0)
-        # Blocked task can still have non-negative score (floor at 0)
-        self.assertGreaterEqual(scores["task:B"], 0)
 
         db.close()
 

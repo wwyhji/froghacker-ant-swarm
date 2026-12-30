@@ -7,11 +7,13 @@ import time
 import unittest
 
 from ant_swarm.pheromone import (
+    MacroScope,
     Pheromone,
     PheromoneDB,
     TRAIL_TTL_MS,
     ALARM_TTL_MS,
     TERRITORY_TTL_MS,
+    deposit_case_trails,
     score_tasks,
     pick_best_task,
 )
@@ -271,40 +273,113 @@ class TestScoreTasks(unittest.TestCase):
         self.assertGreater(scores.get("qid:C01", 0), 0)
 
     def test_multiple_trails_stack(self):
+        """3 条 success trail(闭环) → 先登+3 + 中间+1 + 殿后+3 = 7."""
         ps = [
             self.make_p("trail", "qid:C01", "w1"),
             self.make_p("trail", "qid:C01", "w2"),
             self.make_p("trail", "qid:C01", "w3"),
         ]
         scores = score_tasks(ps, "w4")
-        self.assertEqual(scores["qid:C01"], 3)
+        self.assertEqual(scores["qid:C01"], 7)
+
+    def test_first_mover_bonus(self):
+        """先登: 2 条 success(闭环) → 先登+3 + 殿后+3 = 6."""
+        ps = [
+            self.make_p("trail", "qid:C01", "w1"),
+            self.make_p("trail", "qid:C01", "w2"),
+        ]
+        scores = score_tasks(ps, "w3")
+        self.assertEqual(scores["qid:C01"], 6)
+
+    def test_single_trail_no_first_last_bonus(self):
+        """单条 success 无首尾(单兵), 常规 +1, 保持方向位正负对称."""
+        ps = [self.make_p("trail", "qid:C01", "w1")]
+        scores = score_tasks(ps, "w2")
+        self.assertEqual(scores["qid:C01"], 1)
+
+    # ── 幻觉对抗接线 ──────────────────────────────────────────────
+
+    def test_hallucination_trail_removed(self):
+        """幻觉 trail(rate 0.9 → trust 0.1) 被剔除, 当不存在, 既不 +1 也不 -1."""
+        ps = [self.make_p("trail", "qid:C01", "w2", {"hallucination_rate": 0.9})]
+        scores = score_tasks(ps, "w1")
+        self.assertEqual(scores["qid:C01"], 0)
+
+    def test_hallucination_trail_no_bonus(self):
+        """1 正常 + 1 幻觉 → 可信 success<2 无首尾, 只剩常规 +1."""
+        ps = [
+            self.make_p("trail", "qid:C01", "w2", {"hallucination_rate": 0.9}),
+            self.make_p("trail", "qid:C01", "w3"),
+        ]
+        scores = score_tasks(ps, "w4")
+        self.assertEqual(scores["qid:C01"], 1)
+
+    def test_hallucination_first_trail_excluded_from_bonus(self):
+        """幻觉 trail 即使最早, 也被剔除, 不占先登名额."""
+        ps = [
+            self.make_p("trail", "qid:C01", "w1", {"hallucination_rate": 0.9}, created_at=100),
+            self.make_p("trail", "qid:C01", "w2", {}, created_at=200),
+            self.make_p("trail", "qid:C01", "w3", {}, created_at=300),
+        ]
+        scores = score_tasks(ps, "w4")
+        # 剔除幻觉后 2 条可信 success(闭环) → 先登3 + 殿后3 = 6
+        self.assertEqual(scores["qid:C01"], 6)
+
+    def test_trust_field_discounts_weight(self):
+        """trust=0.5 的 success trail 权重打折为 0.5."""
+        ps = [self.make_p("trail", "qid:C01", "w2", {"trust": 0.5})]
+        scores = score_tasks(ps, "w1")
+        self.assertAlmostEqual(scores["qid:C01"], 0.5, delta=0.001)
+
+    def test_mid_hallucination_rate_discount(self):
+        """rate=0.4 → trust=0.6, 中度幻觉打折而非剔除."""
+        ps = [self.make_p("trail", "qid:C01", "w2", {"hallucination_rate": 0.4})]
+        scores = score_tasks(ps, "w1")
+        self.assertAlmostEqual(scores["qid:C01"], 0.6, delta=0.001)
+
+    def test_unannotated_trail_full_trust(self):
+        """无可信度标注的 trail 默认完全可信(向后兼容)."""
+        ps = [self.make_p("trail", "qid:C01", "w2", {"finding": "x"})]
+        scores = score_tasks(ps, "w1")
+        self.assertEqual(scores["qid:C01"], 1)
+
+    def test_no_closure_bonus_when_recruit_open(self):
+        """recruit 未撤(未闭环) → 末条 success 不拿殿后."""
+        ps = [
+            self.make_p("trail", "qid:C01", "w1"),
+            self.make_p("trail", "qid:C01", "w2"),
+            self.make_p("recruit", "qid:C01", "w3", {"deadline_hours": 48}),
+        ]
+        scores = score_tasks(ps, "w4")
+        # 2 success(未闭环): 先登+3 + 中间+1 = 4; recruit 48h→0; total 4
+        self.assertEqual(scores["qid:C01"], 4)
 
     def test_dead_end_trail_negative(self):
-        """A dead-end trail should push the key's score below zero."""
+        """死路的键不进候选。"""
         ps = [self.make_p("trail", "qid:C01", "w2", {"outcome": "dead_end"})]
         scores = score_tasks(ps, "w1")
-        self.assertEqual(scores["qid:C01"], -1)
+        self.assertNotIn("qid:C01", scores)
 
     def test_dead_end_cancels_positive(self):
-        """One positive + one dead-end trail should net to zero."""
+        """死路不和成功轨迹抵消，键直接退出候选。"""
         ps = [
             self.make_p("trail", "qid:C01", "w2", {"outcome": "success"}),
             self.make_p("trail", "qid:C01", "w3", {"outcome": "dead_end"}),
         ]
         scores = score_tasks(ps, "w1")
-        self.assertEqual(scores["qid:C01"], 0)
+        self.assertNotIn("qid:C01", scores)
 
     def test_done_false_is_dead_end(self):
         """Boolean success marker False should count as negative."""
         ps = [self.make_p("trail", "qid:C01", "w2", {"done": False})]
         scores = score_tasks(ps, "w1")
-        self.assertEqual(scores["qid:C01"], -1)
+        self.assertNotIn("qid:C01", scores)
 
     def test_nested_result_failed_is_dead_end(self):
         """Nested result status should be detected."""
         ps = [self.make_p("trail", "qid:C01", "w2", {"result": {"status": "failed"}})]
         scores = score_tasks(ps, "w1")
-        self.assertEqual(scores["qid:C01"], -1)
+        self.assertNotIn("qid:C01", scores)
 
     def test_plain_trail_stays_positive(self):
         """Trails without outcome markers remain positive (backward compat)."""
@@ -338,8 +413,7 @@ class TestScoreTasks(unittest.TestCase):
             self.make_p("alarm", "qid:C01", "w3"),
         ]
         scores = score_tasks(ps, "w1")
-        # trail (+1) + alarm (-5) = max(0, -4) = 0
-        self.assertEqual(scores["qid:C01"], 0)
+        self.assertNotIn("qid:C01", scores)
 
     def test_alarm_on_clear_key_no_penalty(self):
         """Alarm on a key with no trail should not add score."""
@@ -373,8 +447,8 @@ class TestScoreTasks(unittest.TestCase):
             self.make_p("recruit", "qid:C01", "w4", {"deadline_hours": 12}),
         ]
         scores = score_tasks(ps, "w1")
-        # 2 trails (+2) + recruit 10*(1-12/24)=5 → total 7
-        self.assertAlmostEqual(scores["qid:C01"], 7.0, delta=0.1)
+        # 2 trails(先登+3 + 中间+1=4, 未闭环故无殿后) + recruit 5 → total 9
+        self.assertAlmostEqual(scores["qid:C01"], 9.0, delta=0.1)
 
     def test_occupied_key_negative_even_with_trails(self):
         """Territory held by another → -1 regardless of trail count."""
@@ -392,6 +466,51 @@ class TestScoreTasks(unittest.TestCase):
         scores = score_tasks(ps, "w1")
         # Very far → 0 urgency
         self.assertEqual(scores["qid:C01"], 0)
+
+    def test_scope_drops_keys_outside_cursor(self):
+        scope = MacroScope(node_id="web-handoff", domain="web", mode="outward")
+        ps = [
+            self.make_p("recruit", "web-handoff", "w2", {"deadline_hours": 24}),
+            self.make_p("recruit", "other-task", "w2", {"deadline_hours": 1}),
+        ]
+        scores = score_tasks(ps, "w1", scope=scope)
+        self.assertIn("web-handoff", scores)
+        self.assertNotIn("other-task", scores)
+
+    def test_outward_prefers_unwalked_key(self):
+        scope = MacroScope(domain="web", mode="outward")
+        ps = [
+            self.make_p("trail", "web:known", "w2"),
+            self.make_p("recruit", "web:new", "w2"),
+        ]
+        scores = score_tasks(ps, "w1", scope=scope)
+        self.assertGreater(scores["web:new"], scores["web:known"])
+
+    def test_inward_prefers_trusted_trail(self):
+        scope = MacroScope(domain="web", mode="inward")
+        ps = [
+            self.make_p("trail", "web:known", "w2"),
+            self.make_p("recruit", "web:new", "w2", {"deadline_hours": 24}),
+        ]
+        scores = score_tasks(ps, "w1", scope=scope)
+        self.assertGreater(scores["web:known"], scores["web:new"])
+
+    def test_case_trail_survives_cleanup(self):
+        self.db = PheromoneDB(os.path.join(tempfile.mkdtemp(), "p.db"))
+        self.db.connect()
+        try:
+            deposit_case_trails(self.db, "case-001", {
+                "attack": [{"kind": "方法", "artifact": "knowledge/skills/web/handoff.md"}],
+                "defense": [],
+                "forensics": [],
+            }, MacroScope(node_id="web-handoff"))
+            self.db.cleanup()
+            active = self.db.scan(ptype="case")
+            self.assertEqual(len(active), 1)
+            self.assertEqual(active[0].key, "web-handoff")
+            self.assertFalse(active[0].is_expired)
+        finally:
+            self.db.close()
 
 
 class TestPickBestTask(unittest.TestCase):
